@@ -1,0 +1,198 @@
+---
+title: "Weight-Lifting Exercise Quality from Wearable Sensors"
+subtitle: "Practical Machine Learning, Johns Hopkins University"
+output:
+  html_document:
+    self_contained: true
+---
+
+*AI-assisted worked example for private study.*
+
+```{r analysis, include=FALSE}
+suppressPackageStartupMessages(library(randomForest))
+suppressPackageStartupMessages(library(rpart))
+
+course_url <- "https://d396qusza40orc.cloudfront.net/predmachlearn/"
+read_course <- function(name) {
+  if (!file.exists(name)) download.file(paste0(course_url, name), name, mode = "wb")
+  read.csv(name, na.strings = c("", "NA", "#DIV/0!"),
+           stringsAsFactors = FALSE)
+}
+
+data <- read_course("pml-training.csv")
+data$classe <- factor(data$classe, levels = LETTERS[1:5])
+sensors <- grep(
+  "^(roll|pitch|yaw|total_accel|gyros|accel|magnet)_(belt|arm|dumbbell|forearm)(_[xyz])?$",
+  names(data), value = TRUE
+)
+stopifnot(nrow(data) == 19622L, length(sensors) == 52L,
+          all(vapply(data[sensors], is.numeric, logical(1))),
+          !anyNA(data[c(sensors, "classe", "user_name", "num_window")]))
+
+# One row per participant-by-window group.
+group <- interaction(data$user_name, data$num_window, drop = TRUE)
+stopifnot(all(tapply(data$classe, group, function(x) length(unique(x))) == 1L))
+first <- !duplicated(group)
+windows <- data[first, c("user_name", "classe")]
+windows$key <- as.character(group[first])
+
+# Hold out whole windows within each participant and class.
+set.seed(2026)
+strata <- interaction(windows$user_name, windows$classe, drop = TRUE)
+held_windows <- unlist(lapply(split(windows$key, strata), function(keys) {
+  sample(keys, max(1L, floor(length(keys) / 5)))
+}), use.names = FALSE)
+holdout <- which(as.character(group) %in% held_windows)
+development <- setdiff(seq_len(nrow(data)), holdout)
+stopifnot(!any(group[development] %in% group[holdout]))
+
+# Assign each development window to one of five folds, by stratum.
+live <- !windows$key %in% held_windows
+fold_map <- setNames(rep(NA_integer_, nrow(windows)), windows$key)
+for (keys in split(windows$key[live], droplevels(strata[live]))) {
+  fold_map[sample(keys)] <- rep_len(seq_len(5L), length(keys))
+}
+fold_of_row <- unname(fold_map[as.character(group)])
+stopifnot(!anyNA(fold_of_row[development]), all(is.na(fold_of_row[holdout])))
+
+fit <- function(indices, algorithm, seed) {
+  set.seed(seed)
+  if (algorithm == "Forest") {
+    return(randomForest(x = data[indices, sensors],
+                        y = data$classe[indices], ntree = 101,
+                        mtry = floor(sqrt(length(sensors)))))
+  }
+  rpart(classe ~ ., data = data[indices, c("classe", sensors)],
+        method = "class",
+        control = rpart.control(cp = 0.005, minsplit = 20, xval = 0))
+}
+
+predict_class <- function(model, indices, algorithm) {
+  x <- data[indices, sensors]
+  if (algorithm == "Forest") return(predict(model, newdata = x))
+  predict(model, newdata = x, type = "class")
+}
+
+score <- function(train, test, algorithm, seed) {
+  mdl <- fit(train, algorithm, seed)
+  p <- predict_class(mdl, test, algorithm)
+  c(correct = sum(p == data$classe[test]), n = length(test))
+}
+
+# This optional environment variable accelerates the same independent fits
+# on Unix. The default stays portable and needs no parallel backend.
+run_jobs <- function(jobs, worker) {
+  cores <- as.integer(Sys.getenv("PML_CORES", "1"))
+  if (.Platform$OS.type == "unix" && cores > 1L) {
+    return(parallel::mclapply(jobs, worker, mc.cores = cores, mc.set.seed = FALSE))
+  }
+  lapply(jobs, worker)
+}
+
+cv <- do.call(rbind, run_jobs(seq_len(5L), function(k) {
+  tr <- development[fold_of_row[development] != k]
+  va <- development[fold_of_row[development] == k]
+  tree <- score(tr, va, "Tree", 100L + k)
+  forest <- score(tr, va, "Forest", 200L + k)
+  data.frame(Fold = k, N = length(va),
+             Tree = unname(tree["correct"]), Forest = unname(forest["correct"]))
+}))
+cv_accuracy <- colSums(cv[c("Tree", "Forest")]) / sum(cv$N)
+chosen <- names(which.max(cv_accuracy))
+stopifnot(chosen %in% c("Tree", "Forest"))
+held_model <- fit(development, chosen, 4242L)
+held_pred <- predict_class(held_model, holdout, chosen)
+cm <- table(Actual = data$classe[holdout], Predicted = held_pred)
+held_accuracy <- sum(diag(cm)) / sum(cm)
+baseline_accuracy <- max(prop.table(table(data$classe[development])))
+held_baseline <- mean(data$classe[holdout] == names(which.max(
+  table(data$classe[development]))))
+
+# Additional generalization check for the same fixed forest configuration.
+# No evaluation windows from the main holdout enter this check.
+participants <- sort(unique(data$user_name[development]))
+lopo <- do.call(rbind, run_jobs(seq_along(participants), function(k) {
+  id <- participants[k]
+  tr <- development[data$user_name[development] != id]
+  va <- development[data$user_name[development] == id]
+  s <- score(tr, va, "Forest", 300L + k)
+  data.frame(Participant = id, Accurate = unname(s["correct"]), N = length(va))
+}))
+lopo$Accuracy <- lopo$Accurate / lopo$N
+lopo_accuracy <- sum(lopo$Accurate) / sum(lopo$N)
+
+# Refit on all labeled observations only after evaluation is complete.
+# Form predictions for the separate course quiz without printing its labels.
+test_cases <- read_course("pml-testing.csv")
+stopifnot(nrow(test_cases) == 20L, all(sensors %in% names(test_cases)),
+          !anyNA(test_cases[sensors]))
+final_model <- fit(seq_len(nrow(data)), chosen, 5959L)
+final_x <- test_cases[sensors]
+course_predictions <- if (chosen == "Forest") {
+  predict(final_model, newdata = final_x)
+} else {
+  predict(final_model, newdata = final_x, type = "class")
+}
+stopifnot(length(course_predictions) == 20L)
+pct <- function(x) sprintf("%.2f%%", 100 * x)
+```
+
+## Executive summary
+
+I predicted five ways of performing a dumbbell exercise from accelerometer and related sensor channels. The primary evaluation held out entire recording windows, so no window was shared by training and evaluation. On development data, five-fold window-grouped cross-validation favored the **`r chosen`**. Its untouched holdout accuracy was **`r pct(held_accuracy)`**, corresponding to an estimated error of **`r pct(1 - held_accuracy)`** on new windows from the six known participants. In a separate leave-one-participant-out check, the fixed forest achieved **`r pct(lopo_accuracy)`** pooled accuracy. These evaluations estimate performance under different deployment conditions.
+
+## Data and feature construction
+
+The [course training file](https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv) contains **19,622 observations** from six participants. The factor **classe** records correct execution (A), elbows forward (B), a partial lift (C), a partial lowering (D), or hips forward (E). The [separate course test file](https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv) contains **20 unlabeled cases**.
+
+I used **52 raw sensor channels** from the belt, arm, dumbbell and forearm. The channels describe orientation, acceleration, angular velocity and magnetic field. The model omits the row number, participant identifier, timestamps, window identifiers and window-level summary fields. The participant and window identifiers are used only to construct evaluation groups. The fixed sensor schema is complete in the labeled data and in the 20 operational cases. No outcome-based feature screening or test-set imputation was performed.
+
+## Validation design and model choice
+
+I reserved `r length(held_windows)` participant-window groups (`r format(length(holdout), big.mark = ",")` rows) before model comparison. Windows were sampled separately within each participant and class to retain representation of all classes. The remaining `r format(length(development), big.mark = ",")` rows were assigned to five folds using the same grouping principle. Entire participant-window groups stayed together. This avoids validating on rows from the same recording window as a training row.
+
+I compared a classification tree with a fixed complexity setting with a random forest of **101 trees**. The tree used a complexity parameter of 0.005 and minimum split size of 20. The forest used seven randomly chosen candidate features per split. Both models used the same fold assignments and were ranked by pooled out-of-fold accuracy. The candidate settings were fixed before this comparison. I evaluated the selected model once on the separate holdout.
+
+```{r comparison, echo=FALSE, results="asis"}
+knitr::kable(data.frame(
+  Model = c("Decision tree", "Random forest"),
+  Accuracy = pct(cv_accuracy[c("Tree", "Forest")]),
+  Error = pct(1 - cv_accuracy[c("Tree", "Forest")])
+), align = c("l", "r", "r"))
+```
+
+## Holdout results and expected error
+
+The holdout contains `r sum(cm)` rows. The model classified `r sum(diag(cm))` correctly and `r sum(cm)-sum(diag(cm))` incorrectly. A majority-class baseline scored `r pct(held_baseline)` on the same holdout. The matrix lists actual classes in rows and predictions in columns. Per-class recall divides the diagonal by each row total.
+
+```{r confusion, echo=FALSE, results="asis"}
+cm_display <- as.data.frame.matrix(cm)
+cm_display <- cbind(Actual = rownames(cm_display), cm_display,
+                    Recall = pct(diag(cm) / rowSums(cm)))
+knitr::kable(cm_display, row.names = FALSE, align = c("l", rep("r", 6)))
+```
+
+Read the main error estimate as a **row-weighted** result for additional windows from known participants under a similar recording protocol. Long windows contribute more rows than short ones. The observations within a window are dependent, so a confidence interval treating all rows as independent would overstate precision. The matrix and recalls show where the errors fall rather than relying on a single accuracy value.
+
+## Generalization to a new participant
+
+As a sensitivity check, I repeated the evaluation using one whole participant at a time as validation and the other five for training. This used only development rows and the same fixed forest configuration. No rows from the withheld participant were used to fit that fold. Pooled accuracy was **`r pct(lopo_accuracy)`**, with participant-level results ranging from **`r pct(min(lopo$Accuracy))`** to **`r pct(max(lopo$Accuracy))`**. This large drop shows that the main holdout estimate should not be used to predict performance for unseen people. Six participants provide little basis for extrapolation. Before deployment to new users, collect independent recordings and validate at participant level.
+
+```{r transfer, echo=FALSE, fig.width=7.6, fig.height=3.0, dpi=140, fig.cap="Leave-one-participant-out accuracy on the development data. The dashed line marks pooled accuracy."}
+par(mar = c(4, 4.5, 1, 0.8), las = 1)
+barplot(100 * lopo$Accuracy, names.arg = paste("P", seq_len(nrow(lopo)), sep = ""),
+        col = "#32758b", border = NA, ylim = c(0, 100),
+        ylab = "Accuracy (%)", xlab = "Withheld participant")
+abline(h = 100 * lopo_accuracy, lty = 2, lwd = 2, col = "#a45036")
+```
+
+## Applying the selected model
+
+After estimating error, I refitted the selected classifier on all 19,622 labeled rows and checked that it produced one prediction for each of the 20 course cases, in their original order. These unlabeled rows were used for application only. Their predicted labels are stored by the code as **course_predictions** for the separate course quiz and are omitted from this writeup. This report does not include a score for those 20 cases because their outcomes are not in the file.
+
+## Reproducible R code
+
+The source uses R, **rpart** and **randomForest**. It downloads the two public course files if they are absent. Running the code reproduces the chosen split, model comparison and error estimates.
+
+```{r show-analysis, ref.label="analysis", echo=TRUE, eval=FALSE}
+```
